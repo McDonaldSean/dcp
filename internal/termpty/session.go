@@ -7,7 +7,6 @@ package termpty
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -45,9 +44,8 @@ type Session struct {
 
 	tp *Process
 
-	mu     sync.Mutex
-	conn   net.Conn
-	closed atomic.Bool
+	mu   sync.Mutex
+	conn net.Conn
 
 	// Tracks the in-flight handleConn goroutine so graceful shutdown can
 	// wait for the HMP1 session to flush its Exit frame before closing the
@@ -62,6 +60,15 @@ type Session struct {
 	exitCode atomic.Int32
 	exitDone chan struct{}
 
+	// stopCh is closed by Close() to request immediate teardown. watchExit
+	// is the sole owner of the PTY/conn close sequence and reads stopCh to
+	// distinguish a natural process exit from an explicit stop request.
+	// stopOnce guards the close(stopCh) call so Close() is idempotent.
+	stopOnce sync.Once
+	stopCh   chan struct{}
+
+	// doneCh is closed by watchExit's defer when the session has finished
+	// tearing itself down. Both Close() and Done() observe it.
 	doneCh chan struct{}
 }
 
@@ -121,6 +128,7 @@ func StartSession(ctx context.Context, cfg SessionConfig, tp *Process, log logr.
 		tp:       tp,
 		conn:     conn,
 		exitDone: make(chan struct{}),
+		stopCh:   make(chan struct{}),
 		doneCh:   make(chan struct{}),
 	}
 
@@ -176,32 +184,74 @@ func (s *Session) waitProcessExit() int32 {
 	return s.exitCode.Load()
 }
 
-// watchExit blocks until the PTY process exits, then performs a graceful
-// teardown: it publishes the exit code, closes the PTY (so the in-flight
-// hmp1.Serve invocation drains and sends its Exit frame), waits a bounded
-// amount of time for the handler to finish, then closes the connection. The
-// UDS file itself is owned by the terminal host (the listener side) and is
-// not removed here.
+// watchExit is the sole owner of session teardown. It runs concurrently with
+// the in-flight HMP v1 handler and is the only goroutine that ever closes the
+// PTY handles or the connection. It blocks until either:
+//
+//   - the underlying PTY-attached process exits naturally (the inner wait
+//     goroutine produces an exit code on waitDone), or
+//   - Close() requests an explicit teardown by closing stopCh.
+//
+// In both cases watchExit calls PTY.Close exactly once, drains the inner wait
+// goroutine, gives the in-flight HMP v1 handler a bounded window to flush its
+// Exit frame, then closes the connection. The single-owner pattern eliminates
+// the historical race where Close() and watchExit() both closed the conpty
+// handles concurrently with cp.Wait's WaitForSingleObject(pi.Process) loop —
+// that race could close a stale handle that Windows had already recycled for
+// another component in the same process (e.g. DCP's process cleanup job
+// handle), cascade-killing every job-assigned sibling resource.
+//
+// The UDS file itself is owned by the terminal host (the listener side) and
+// is not removed here.
 func (s *Session) watchExit() {
 	defer close(s.doneCh)
-	exitCode := s.tp.WaitExit()
-	s.log.Info("Terminal-attached process exited", "exitCode", exitCode)
-	s.signalProcessExit(exitCode)
 
-	// Close the PTY to wake up any blocked Serve PTY pump. After this, Serve
-	// will drain, call waitProcessExit (already unblocked), write the Exit
-	// frame, and return.
+	// Isolate the WaitForSingleObject call to a single goroutine so no other
+	// code path observes pi.Process. It will return when the process exits
+	// naturally or when PTY.Close (called by us, below) closes pi.Process.
+	waitDone := make(chan int32, 1)
+	go func() {
+		waitDone <- s.tp.WaitExit()
+	}()
+
+	var (
+		exitCode    int32
+		waitDrained bool
+	)
+	select {
+	case exitCode = <-waitDone:
+		waitDrained = true
+		s.log.Info("Terminal-attached process exited", "exitCode", exitCode)
+	case <-s.stopCh:
+		s.log.V(1).Info("Terminal session received explicit stop request")
+	}
+
+	// Single PTY.Close call. This kills the conhost (and the attached child
+	// if it was still running) and closes all conpty handles. After this,
+	// pty.Read in hmp1.Serve's read pump will fail and the in-flight handler
+	// will unwind so we can close the connection.
 	if s.tp != nil && s.tp.PTY != nil {
 		_ = s.tp.PTY.Close()
 	}
+
+	// Drain the inner wait goroutine if we took the stopCh path. Closing the
+	// PTY caused pi.Process to be closed; the wait will return with
+	// WAIT_FAILED / ERROR_INVALID_HANDLE and the closure in pty_windows.go
+	// will report -1.
+	if !waitDrained {
+		select {
+		case <-waitDone:
+		case <-time.After(2 * time.Second):
+			s.log.V(1).Info("Timed out waiting for PTY wait goroutine to drain")
+		}
+	}
+
+	s.signalProcessExit(exitCode)
 
 	// Give the in-flight HMP v1 handler a moment to flush its Exit frame
 	// before we slam the connection shut.
 	s.waitConnsOrTimeout(2 * time.Second)
 
-	if !s.closed.CompareAndSwap(false, true) {
-		return
-	}
 	s.mu.Lock()
 	conn := s.conn
 	s.conn = nil
@@ -244,39 +294,38 @@ func (s *Session) Done() <-chan struct{} {
 	return s.doneCh
 }
 
-// Close closes the active connection, closes the PTY master, and signals
-// teardown. Safe to call multiple times.
+// Close requests an immediate teardown of the session and blocks until
+// watchExit has finished its single-owner cleanup of the PTY and connection.
+// Safe to call multiple times.
 //
-// Unlike watchExit's graceful path, Close interrupts the in-flight HMP v1
+// Unlike watchExit's natural-exit path, Close interrupts the in-flight HMP v1
 // handler immediately. Use it when an external caller (e.g.
 // controller-runtime reconciliation tearing down the run) wants the session
 // gone NOW. The UDS file is owned by the terminal host and is not removed
 // here.
+//
+// The bounded wait protects the caller against a stuck teardown (e.g. the
+// inner WaitForSingleObject hanging on a kernel handle that never signals);
+// in practice teardown completes well within the timeout.
 func (s *Session) Close() error {
-	if !s.closed.CompareAndSwap(false, true) {
-		return nil
-	}
-
 	// Best-effort: publish a 0 exit code if we don't have a real one yet, so
 	// any in-flight Serve invocation doesn't block forever inside waitExit.
 	s.signalProcessExit(0)
 
-	var firstErr error
-	s.mu.Lock()
-	conn := s.conn
-	s.conn = nil
-	s.mu.Unlock()
-	if conn != nil {
-		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-			firstErr = err
-		}
+	// Trigger watchExit's stop branch. Idempotent.
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+	})
+
+	// Wait for watchExit to complete teardown. We do not touch any conpty
+	// handles or the connection ourselves — that is watchExit's exclusive
+	// responsibility.
+	const closeTimeout = 5 * time.Second
+	select {
+	case <-s.doneCh:
+	case <-time.After(closeTimeout):
+		s.log.Error(nil, "Timed out waiting for terminal session teardown", "timeout", closeTimeout.String())
 	}
 
-	if s.tp != nil && s.tp.PTY != nil {
-		if err := s.tp.PTY.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-
-	return firstErr
+	return nil
 }
