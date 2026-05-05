@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,37 +19,45 @@ import (
 	"github.com/microsoft/dcp/internal/hmp1"
 )
 
-// Session owns the lifecycle of a single PTY-attached process plus the
-// HMP v1 listener that bridges viewer connections to that PTY. It is shared
-// between the executable runner (one Session per executable replica started
-// under WithTerminal) and the container reconciler (one Session per
+// Session owns the lifecycle of a single PTY-attached process plus a single
+// HMP v1 connection that bridges that PTY to the Aspire terminal host. It is
+// shared between the executable runner (one Session per executable replica
+// started under WithTerminal) and the container reconciler (one Session per
 // container started under WithTerminal).
 //
+// Connection direction: DCP dials into the terminal host's listener. The
+// terminal host owns the UDS file and is started before any Session is
+// created (the resource model wires a WaitAnnotation that holds the target
+// resource until the terminal host reports running). This direction means
+// the terminal host is guaranteed to be receiving from the very first byte
+// the PTY emits, so a long-running shell's initial prompt is captured even
+// for late dashboard viewers (the terminal host preserves its own
+// scrollback).
+//
 // When the underlying process exits the session sends a final Exit frame to
-// any connected viewer (via hmp1.Serve's waitExit hook), then tears down the
-// listener. Calling Close() forces the same teardown.
+// the connected viewer (via hmp1.Serve's waitExit hook), then closes the
+// connection. Calling Close() forces the same teardown.
 type Session struct {
-	log      logr.Logger
-	listener net.Listener
-	udsPath  string
-	cols     int
-	rows     int
+	log     logr.Logger
+	udsPath string
+	cols    int
+	rows    int
 
 	tp *Process
 
-	mu       sync.Mutex
-	currConn net.Conn
-	closed   atomic.Bool
+	mu     sync.Mutex
+	conn   net.Conn
+	closed atomic.Bool
 
-	// Tracks active handleConn goroutines so graceful shutdown can wait for
-	// in-flight HMP1 sessions to flush their Exit frame before closing the
-	// listener.
+	// Tracks the in-flight handleConn goroutine so graceful shutdown can
+	// wait for the HMP1 session to flush its Exit frame before closing the
+	// connection.
 	connWg sync.WaitGroup
 
 	// exitDone is closed once the underlying PTY-attached process has exited;
 	// exitCode then holds the observed exit code. This is the signal used by
-	// each handleConn's waitExit hook so that hmp1.Serve sends the real exit
-	// code on the per-connection Exit frame.
+	// handleConn's waitExit hook so that hmp1.Serve sends the real exit code
+	// on the Exit frame.
 	exitOnce sync.Once
 	exitCode atomic.Int32
 	exitDone chan struct{}
@@ -58,70 +65,71 @@ type Session struct {
 	doneCh chan struct{}
 }
 
-// StartSession opens a listener at cfg.UDSPath, then spawns an accept loop
-// that runs hmp1.Serve on each accepted connection. The PTY-attached process
-// must already be running (passed via tp); the session owns tp from this
-// point forward and will close it on shutdown.
+// dialUDSWithRetry dials the given UDS path, retrying briefly to absorb the
+// race where the terminal host has reported running but its listener has not
+// yet bound. The WaitAnnotation in the resource model already sequences the
+// terminal host before any resource that uses it, so this retry budget is
+// only meant to cover the small window between the host process declaring
+// itself ready and its listener actually existing on disk.
+func dialUDSWithRetry(ctx context.Context, udsPath string) (net.Conn, error) {
+	const (
+		attempts = 50
+		every    = 100 * time.Millisecond
+	)
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var d net.Dialer
+		dialCtx, cancel := context.WithTimeout(ctx, every)
+		conn, err := d.DialContext(dialCtx, "unix", udsPath)
+		cancel()
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(every):
+		}
+	}
+	return nil, fmt.Errorf("dial %q after %d attempts: %w", udsPath, attempts, lastErr)
+}
+
+// StartSession dials cfg.UDSPath, then spawns an HMP v1 server on that
+// connection. The PTY-attached process must already be running (passed via
+// tp); the session owns tp from this point forward and will close it on
+// shutdown.
 func StartSession(ctx context.Context, cfg SessionConfig, tp *Process, log logr.Logger) (*Session, error) {
 	udsPath := cfg.UDSPath
-	// Best-effort cleanup of a stale socket file from a previous run.
-	if _, statErr := os.Stat(udsPath); statErr == nil {
-		_ = os.Remove(udsPath)
-	}
 
-	lc := net.ListenConfig{}
-	lis, err := lc.Listen(ctx, "unix", udsPath)
+	conn, err := dialUDSWithRetry(ctx, udsPath)
 	if err != nil {
 		_ = tp.PTY.Close()
-		return nil, fmt.Errorf("failed to listen on terminal UDS %q: %w", udsPath, err)
+		return nil, fmt.Errorf("failed to dial terminal UDS %q: %w", udsPath, err)
 	}
 
 	cols, rows := normalizeDimensions(cfg.Cols, cfg.Rows)
 
 	s := &Session{
 		log:      log.WithValues("UDSPath", udsPath, "PID", tp.PID),
-		listener: lis,
 		udsPath:  udsPath,
 		cols:     cols,
 		rows:     rows,
 		tp:       tp,
+		conn:     conn,
 		exitDone: make(chan struct{}),
 		doneCh:   make(chan struct{}),
 	}
 
-	go s.acceptLoop(ctx)
+	s.connWg.Add(1)
+	go s.handleConn(ctx, conn)
 	go s.watchExit()
 
-	s.log.Info("Terminal session listening")
+	s.log.Info("Terminal session connected to host")
 	return s, nil
-}
-
-// acceptLoop accepts incoming connections one at a time. If a new connection
-// arrives while a previous one is still active, the previous connection is
-// closed (last-writer-wins), matching the single-viewer model of the initial
-// slice.
-func (s *Session) acceptLoop(ctx context.Context) {
-	for {
-		conn, err := s.listener.Accept()
-		if err != nil {
-			if !s.closed.Load() && !errors.Is(err, net.ErrClosed) {
-				s.log.Error(err, "Terminal session accept loop terminated unexpectedly")
-			}
-			return
-		}
-
-		// Take over the "current connection" slot, closing any prior one.
-		s.mu.Lock()
-		if prev := s.currConn; prev != nil {
-			s.log.V(1).Info("Closing previous terminal viewer connection in favor of new one")
-			_ = prev.Close()
-		}
-		s.currConn = conn
-		s.mu.Unlock()
-
-		s.connWg.Add(1)
-		go s.handleConn(ctx, conn)
-	}
 }
 
 func (s *Session) handleConn(ctx context.Context, conn net.Conn) {
@@ -129,8 +137,8 @@ func (s *Session) handleConn(ctx context.Context, conn net.Conn) {
 	defer func() {
 		_ = conn.Close()
 		s.mu.Lock()
-		if s.currConn == conn {
-			s.currConn = nil
+		if s.conn == conn {
+			s.conn = nil
 		}
 		s.mu.Unlock()
 	}()
@@ -144,8 +152,8 @@ func (s *Session) handleConn(ctx context.Context, conn net.Conn) {
 	// waitExit is invoked by hmp1.Serve after its PTY read pump returns
 	// (i.e. when pty.Close has been called or an upstream EOF was observed).
 	// It blocks until the underlying process exit has been signalled and
-	// returns the observed exit code, so the per-connection Exit frame
-	// carries the real code rather than a synthetic 0.
+	// returns the observed exit code, so the Exit frame carries the real
+	// code rather than a synthetic 0.
 	if serveErr := hmp1.Serve(ctx, conn, s.tp.PTY, s.waitProcessExit, opts); serveErr != nil {
 		s.log.V(1).Info("HMP v1 serve exited with error", "err", serveErr.Error())
 	}
@@ -169,10 +177,11 @@ func (s *Session) waitProcessExit() int32 {
 }
 
 // watchExit blocks until the PTY process exits, then performs a graceful
-// teardown: it publishes the exit code, closes the PTY (so any in-flight
+// teardown: it publishes the exit code, closes the PTY (so the in-flight
 // hmp1.Serve invocation drains and sends its Exit frame), waits a bounded
-// amount of time for those handlers to finish, then closes the listener and
-// removes the UDS file.
+// amount of time for the handler to finish, then closes the connection. The
+// UDS file itself is owned by the terminal host (the listener side) and is
+// not removed here.
 func (s *Session) watchExit() {
 	defer close(s.doneCh)
 	exitCode := s.tp.WaitExit()
@@ -186,18 +195,23 @@ func (s *Session) watchExit() {
 		_ = s.tp.PTY.Close()
 	}
 
-	// Give in-flight HMP v1 handlers a moment to flush their Exit frame
-	// before we slam the listener shut.
+	// Give the in-flight HMP v1 handler a moment to flush its Exit frame
+	// before we slam the connection shut.
 	s.waitConnsOrTimeout(2 * time.Second)
 
 	if !s.closed.CompareAndSwap(false, true) {
 		return
 	}
-	_ = s.listener.Close()
-	_ = os.Remove(s.udsPath)
+	s.mu.Lock()
+	conn := s.conn
+	s.conn = nil
+	s.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
 }
 
-// waitConnsOrTimeout blocks until all in-flight handleConn goroutines have
+// waitConnsOrTimeout blocks until the in-flight handleConn goroutine has
 // finished, or until the timeout elapses, whichever comes first.
 func (s *Session) waitConnsOrTimeout(timeout time.Duration) {
 	done := make(chan struct{})
@@ -208,7 +222,7 @@ func (s *Session) waitConnsOrTimeout(timeout time.Duration) {
 	select {
 	case <-done:
 	case <-time.After(timeout):
-		s.log.V(1).Info("Timed out waiting for HMP v1 handlers to drain; forcing teardown")
+		s.log.V(1).Info("Timed out waiting for HMP v1 handler to drain; forcing teardown")
 	}
 }
 
@@ -230,32 +244,32 @@ func (s *Session) Done() <-chan struct{} {
 	return s.doneCh
 }
 
-// Close stops the listener, closes any active connection, closes the PTY
-// master, and removes the UDS file. Safe to call multiple times.
+// Close closes the active connection, closes the PTY master, and signals
+// teardown. Safe to call multiple times.
 //
-// Unlike watchExit's graceful path, Close interrupts in-flight HMP v1 handlers
-// immediately. Use it when an external caller (e.g. controller-runtime
-// reconciliation tearing down the run) wants the listener gone NOW.
+// Unlike watchExit's graceful path, Close interrupts the in-flight HMP v1
+// handler immediately. Use it when an external caller (e.g.
+// controller-runtime reconciliation tearing down the run) wants the session
+// gone NOW. The UDS file is owned by the terminal host and is not removed
+// here.
 func (s *Session) Close() error {
 	if !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}
 
 	// Best-effort: publish a 0 exit code if we don't have a real one yet, so
-	// any in-flight Serve invocations don't block forever inside waitExit.
+	// any in-flight Serve invocation doesn't block forever inside waitExit.
 	s.signalProcessExit(0)
 
 	var firstErr error
-	if err := s.listener.Close(); err != nil {
-		firstErr = err
-	}
-
 	s.mu.Lock()
-	conn := s.currConn
-	s.currConn = nil
+	conn := s.conn
+	s.conn = nil
 	s.mu.Unlock()
 	if conn != nil {
-		_ = conn.Close()
+		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			firstErr = err
+		}
 	}
 
 	if s.tp != nil && s.tp.PTY != nil {
@@ -264,7 +278,5 @@ func (s *Session) Close() error {
 		}
 	}
 
-	// Best-effort UDS file cleanup.
-	_ = os.Remove(s.udsPath)
 	return firstErr
 }

@@ -16,7 +16,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -44,6 +43,15 @@ func TestTerminalSessionEndToEndWindows(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	// Test plays the role of the terminal host: listen on the UDS first,
+	// then start the session (which dials in), then accept the dialed
+	// connection.
+	lis, err := net.Listen("unix", udsPath)
+	if err != nil {
+		t.Fatalf("listen UDS: %v", err)
+	}
+	defer lis.Close()
+
 	tp, err := StartProcess(ctx, CommandSpec{
 		CommandLine: BuildWindowsCommandLine(`C:\Windows\System32\cmd.exe`, []string{"/c", "echo hello-world-from-conpty && exit 0"}),
 		Cols:        100,
@@ -64,15 +72,9 @@ func TestTerminalSessionEndToEndWindows(t *testing.T) {
 	}
 	defer session.Close()
 
-	// Give the listener a moment to actually bind. acceptLoop runs in a
-	// goroutine; on Windows UDS a Dial too soon can race the Listen.
-	if err := waitForUDS(udsPath, 2*time.Second); err != nil {
-		t.Fatalf("waiting for UDS to appear: %v", err)
-	}
-
-	conn, err := net.Dial("unix", udsPath)
+	conn, err := lis.Accept()
 	if err != nil {
-		t.Fatalf("dial UDS: %v", err)
+		t.Fatalf("accept UDS: %v", err)
 	}
 	defer conn.Close()
 
@@ -177,15 +179,4 @@ func readClientFrame(r net.Conn) (hmp1.FrameType, []byte, error) {
 		return 0, nil, err
 	}
 	return t, payload, nil
-}
-
-func waitForUDS(path string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(path); err == nil {
-			return nil
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	return fmt.Errorf("UDS %q did not appear within %s", path, timeout)
 }
